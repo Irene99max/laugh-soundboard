@@ -1,4 +1,4 @@
-var CACHE_NAME = 'laugh-soundboard-v1';
+var CACHE_NAME = 'laugh-soundboard-v2';
 var ASSETS = [
   './',
   './index.html',
@@ -34,22 +34,21 @@ self.addEventListener('activate', function (event) {
   );
 });
 
+// Network-first when online (so updates arrive immediately), instant cache fallback when offline
 self.addEventListener('fetch', function (event) {
   if (event.request.method !== 'GET') return;
   event.respondWith(
-    caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
-      if (cached) return cached;
-      return fetch(event.request).then(function (response) {
-        if (!response || response.status !== 200 || response.type !== 'basic') {
-          return response;
-        }
+    fetch(event.request).then(function (response) {
+      if (response && response.status === 200 && response.type === 'basic') {
         var copy = response.clone();
         caches.open(CACHE_NAME).then(function (cache) {
           cache.put(event.request, copy);
         });
-        return response;
-      }).catch(function () {
-        return caches.match('./index.html');
+      }
+      return response;
+    }).catch(function () {
+      return caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
+        return cached || caches.match('./index.html');
       });
     })
   );

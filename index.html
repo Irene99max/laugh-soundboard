@@ -466,11 +466,12 @@
       <div class="brand">
         <span id="statusDot" class="live-dot loading"></span>
         <div class="title-group">
-          <h1>罐头笑声台</h1>
+          <h1>罐头笑声台 <span style="font-size:11px;font-weight:600;color:#6c7893;">v2</span></h1>
           <div id="statusText" class="subtitle">正在加载音效…</div>
         </div>
       </div>
       <div class="header-actions">
+        <button id="sessionBtn" class="pill-btn" type="button" style="margin-right:6px;">混音</button>
         <button id="modeBtn" class="pill-btn" type="button">单音切播</button>
         <button id="helpBtn" class="help-btn" type="button" aria-label="使用说明">?</button>
       </div>
@@ -519,7 +520,9 @@
       var buffers = {};
       var decodingPromises = {};
       var activeVoices = [];
+      var activeHtmlAudios = [];
       var layerMode = false;
+      var forceLoudMode = false; // false = ambient (mix with BGM), true = playback (ignores mute switch)
       var volumePct = 100;
       var decodedCount = 0;
       var offlineReady = false;
@@ -527,6 +530,7 @@
 
       var padGrid = document.getElementById('padGrid');
       var stopBtn = document.getElementById('stopBtn');
+      var sessionBtn = document.getElementById('sessionBtn');
       var modeBtn = document.getElementById('modeBtn');
       var volSlider = document.getElementById('volSlider');
       var volValue = document.getElementById('volValue');
@@ -550,14 +554,27 @@
           layerMode = true;
           updateModeUI();
         }
-      } catch (e) {}
-
-      // Prefer ambient session on iOS 17+ so background BGM never pauses
-      try {
-        if (navigator.audioSession) {
-          navigator.audioSession.type = 'ambient';
+        if (localStorage.getItem('laugh_force_loud') === '1') {
+          forceLoudMode = true;
         }
       } catch (e) {}
+
+      function applyAudioSession() {
+        try {
+          if (navigator.audioSession) {
+            navigator.audioSession.type = forceLoudMode ? 'playback' : 'ambient';
+          }
+        } catch (e) {}
+        if (forceLoudMode) {
+          sessionBtn.className = 'pill-btn active';
+          sessionBtn.textContent = '强响';
+        } else {
+          sessionBtn.className = 'pill-btn';
+          sessionBtn.textContent = '混音';
+        }
+      }
+
+      applyAudioSession();
 
       function ensureAudioContext() {
         if (audioCtx) return audioCtx;
@@ -648,10 +665,11 @@
       function updateReadyStatus() {
         if (decodedCount >= CLIPS.length && CLIPS.length > 0) {
           statusDot.className = 'live-dot';
-          if (offlineReady) {
-            statusText.textContent = '离线就绪 ✓ · 断网可用 · 不中断BGM';
+          var prefix = offlineReady ? '离线就绪 ✓ · ' : '就绪 · ';
+          if (forceLoudMode) {
+            statusText.textContent = prefix + '强响模式（无视静音键）';
           } else {
-            statusText.textContent = '就绪 · 与 BGM 混音不中断';
+            statusText.textContent = prefix + '混音不中断BGM（无声请关静音键）';
           }
         } else {
           statusDot.className = 'live-dot loading';
@@ -682,7 +700,37 @@
         for (var i = 0; i < list.length; i++) {
           fadeOutVoice(list[i], dur);
         }
+        var htmlList = activeHtmlAudios.slice();
+        activeHtmlAudios = [];
+        for (var j = 0; j < htmlList.length; j++) {
+          try {
+            htmlList[j].audio.pause();
+            htmlList[j].audio.currentTime = 0;
+          } catch (e) {}
+        }
         refreshPadVisuals();
+      }
+
+      function playHtmlFallback(clip) {
+        if (!layerMode && (activeVoices.length > 0 || activeHtmlAudios.length > 0)) {
+          stopAll(0.05);
+        }
+        var audio = new Audio('data:audio/mpeg;base64,' + clip.b64);
+        audio.volume = Math.min(1, volumePct / 100);
+        var entry = {
+          id: clip.id,
+          audio: audio,
+          duration: clip.duration
+        };
+        activeHtmlAudios.push(entry);
+        audio.onended = function () {
+          var idx = activeHtmlAudios.indexOf(entry);
+          if (idx !== -1) activeHtmlAudios.splice(idx, 1);
+          refreshPadVisuals();
+        };
+        audio.play().catch(function () {});
+        refreshPadVisuals();
+        startVisualLoop();
       }
 
       function startBuffer(clip, buffer) {
@@ -729,32 +777,35 @@
       }
 
       function triggerClip(clip) {
-        var ctx = ensureAudioContext();
-        if (!ctx) return;
+        applyAudioSession();
 
-        if (ctx.state === 'suspended' && ctx.resume) {
-          try {
-            var p = ctx.resume();
-            if (p && p.then) {
-              p.then(function () {
-                if (buffers[clip.id]) {
-                  startBuffer(clip, buffers[clip.id]);
-                } else {
-                  decodeClip(clip).then(function (buf) {
-                    startBuffer(clip, buf);
-                  });
-                }
-              });
-              return;
-            }
-          } catch (e) {}
+        // In Force Loud mode without navigator.audioSession, use HTML5 <audio> so iOS ignores mute switch
+        if (forceLoudMode && !navigator.audioSession) {
+          playHtmlFallback(clip);
+          return;
+        }
+
+        var ctx = ensureAudioContext();
+        if (!ctx) {
+          playHtmlFallback(clip);
+          return;
+        }
+
+        // Synchronously resume inside trusted click gesture (required by iOS Safari / Standalone PWA)
+        if (ctx.state !== 'running' && ctx.resume) {
+          try { ctx.resume(); } catch (e) {}
         }
 
         if (buffers[clip.id]) {
           startBuffer(clip, buffers[clip.id]);
         } else {
           decodeClip(clip).then(function (buf) {
+            if (ctx.state !== 'running' && ctx.resume) {
+              try { ctx.resume(); } catch (e) {}
+            }
             startBuffer(clip, buf);
+          }).catch(function () {
+            playHtmlFallback(clip);
           });
         }
       }
@@ -765,7 +816,7 @@
 
       function refreshPadVisuals() {
         var now = audioCtx ? audioCtx.currentTime : 0;
-        var hasActive = activeVoices.length > 0;
+        var hasActive = activeVoices.length > 0 || activeHtmlAudios.length > 0;
 
         if (hasActive) {
           stopBtn.className = 'stop-btn active';
@@ -789,6 +840,16 @@
             }
           }
 
+          var htmlEntry = null;
+          if (!voice) {
+            for (var h = activeHtmlAudios.length - 1; h >= 0; h--) {
+              if (activeHtmlAudios[h].id === clip.id && !activeHtmlAudios[h].audio.paused) {
+                htmlEntry = activeHtmlAudios[h];
+                break;
+              }
+            }
+          }
+
           if (voice) {
             var elapsed = Math.max(0, now - voice.startTime);
             var pct = Math.min(100, (elapsed / voice.duration) * 100);
@@ -796,6 +857,14 @@
             el.button.className = 'pad pad-' + clip.theme + ' playing';
             el.progressFill.style.width = pct.toFixed(1) + '%';
             el.badge.textContent = '剩余 ' + formatSec(rem);
+          } else if (htmlEntry) {
+            var hElapsed = htmlEntry.audio.currentTime || 0;
+            var hDur = htmlEntry.audio.duration || htmlEntry.duration || 1;
+            var hPct = Math.min(100, (hElapsed / hDur) * 100);
+            var hRem = Math.max(0, hDur - hElapsed);
+            el.button.className = 'pad pad-' + clip.theme + ' playing';
+            el.progressFill.style.width = hPct.toFixed(1) + '%';
+            el.badge.textContent = '剩余 ' + formatSec(hRem);
           } else {
             el.button.className = 'pad pad-' + clip.theme;
             el.progressFill.style.width = '0%';
@@ -808,7 +877,7 @@
         if (rafId) return;
         function tick() {
           refreshPadVisuals();
-          if (activeVoices.length > 0) {
+          if (activeVoices.length > 0 || activeHtmlAudios.length > 0) {
             rafId = window.requestAnimationFrame(tick);
           } else {
             rafId = null;
@@ -828,29 +897,9 @@
       }
 
       function bindFastTap(element, handler) {
-        var lastTouchTime = 0;
-        element.addEventListener('touchstart', function (e) {
-          e.preventDefault();
-          lastTouchTime = Date.now();
-          element.classList.add('pressed');
-          unlockAudio();
-          handler();
-        }, { passive: false });
-
-        element.addEventListener('touchend', function () {
-          element.classList.remove('pressed');
-          if (audioCtx && audioCtx.state === 'suspended' && audioCtx.resume) {
-            try { audioCtx.resume(); } catch (e) {}
-          }
-        });
-
-        element.addEventListener('touchcancel', function () {
-          element.classList.remove('pressed');
-        });
-
-        element.addEventListener('mousedown', function (e) {
-          if (Date.now() - lastTouchTime < 500) return;
-          if (e.button !== 0) return;
+        // Use standard click so iOS Safari / Standalone PWA ALWAYS counts it as a trusted user activation
+        // (CSS touch-action: manipulation already removes the 300ms tap delay on iOS)
+        element.addEventListener('click', function () {
           unlockAudio();
           handler();
         });
@@ -915,6 +964,15 @@
       // Controls
       bindFastTap(stopBtn, function () {
         stopAll(0.38);
+      });
+
+      sessionBtn.addEventListener('click', function () {
+        forceLoudMode = !forceLoudMode;
+        applyAudioSession();
+        updateReadyStatus();
+        try {
+          localStorage.setItem('laugh_force_loud', forceLoudMode ? '1' : '0');
+        } catch (e) {}
       });
 
       modeBtn.addEventListener('click', function () {
