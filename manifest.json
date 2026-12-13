@@ -1,0 +1,25 @@
+{
+  "name": "罐头笑声台 · 直播音效",
+  "short_name": "罐头笑声",
+  "description": "TikTok 娱乐直播专用罐头笑声音效台，与后台 BGM 混音播放不中断",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0d14",
+  "theme_color": "#0b0d14",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
