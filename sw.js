@@ -1,4 +1,4 @@
-var CACHE_NAME = 'laugh-soundboard-v3';
+var CACHE_NAME = 'laugh-soundboard-v4';
 var ASSETS = [
   './',
   './index.html',

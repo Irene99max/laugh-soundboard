@@ -552,12 +552,12 @@
       <div class="brand">
         <span id="statusDot" class="live-dot loading"></span>
         <div class="title-group">
-          <h1>罐头笑声台 <span style="font-size:11px;font-weight:600;color:#6c7893;">v3</span></h1>
+          <h1>罐头笑声台 <span style="font-size:11px;font-weight:600;color:#6c7893;">v4</span></h1>
           <div id="statusText" class="subtitle">正在加载音效…</div>
         </div>
       </div>
       <div class="header-actions">
-        <button id="sessionBtn" class="pill-btn" type="button" style="margin-right:6px;">混音</button>
+        <button id="sessionBtn" class="pill-btn" type="button" style="margin-right:6px;">闪避混音</button>
         <button id="modeBtn" class="pill-btn" type="button">单音切播</button>
         <button id="helpBtn" class="help-btn" type="button" aria-label="使用说明">?</button>
       </div>
@@ -608,7 +608,7 @@
       var activeVoices = [];
       var activeHtmlAudios = [];
       var layerMode = false;
-      var forceLoudMode = false; // false = ambient (mix with BGM), true = playback (ignores mute switch)
+      var sessionMode = 'transient'; // 'transient' (duck & mix), 'ambient' (equal mix), 'playback' (force loud)
       var volumePct = 100;
       var decodedCount = 0;
       var offlineReady = false;
@@ -640,35 +640,63 @@
           layerMode = true;
           updateModeUI();
         }
-        if (localStorage.getItem('laugh_force_loud') === '1') {
-          forceLoudMode = true;
+        var savedSession = localStorage.getItem('laugh_session_mode');
+        if (savedSession === 'transient' || savedSession === 'ambient' || savedSession === 'playback') {
+          sessionMode = savedSession;
         }
       } catch (e) {}
 
       function applyAudioSession() {
         try {
           if (navigator.audioSession) {
-            navigator.audioSession.type = forceLoudMode ? 'playback' : 'ambient';
+            navigator.audioSession.type = sessionMode;
           }
         } catch (e) {}
-        if (forceLoudMode) {
+        if (sessionMode === 'playback') {
           sessionBtn.className = 'pill-btn active';
           sessionBtn.textContent = '强响';
+        } else if (sessionMode === 'ambient') {
+          sessionBtn.className = 'pill-btn';
+          sessionBtn.textContent = '平行混音';
         } else {
           sessionBtn.className = 'pill-btn';
-          sessionBtn.textContent = '混音';
+          sessionBtn.textContent = '闪避混音';
         }
       }
 
       applyAudioSession();
 
+      function resetAudioContext() {
+        stopAll(0.02);
+        if (audioCtx) {
+          try {
+            if (audioCtx.close) audioCtx.close();
+          } catch (e) {}
+        }
+        audioCtx = null;
+        masterGain = null;
+        compressor = null;
+        buffers = {};
+        decodingPromises = {};
+        decodedCount = 0;
+        applyAudioSession();
+        ensureAudioContext();
+        for (var i = 0; i < CLIPS.length; i++) {
+          decodeClip(CLIPS[i]).catch(function () {});
+        }
+      }
+
       function ensureAudioContext() {
-        if (audioCtx) return audioCtx;
+        if (audioCtx && audioCtx.state !== 'closed') return audioCtx;
         if (!AudioCtx) {
           statusText.textContent = '当前浏览器不支持 Web Audio';
           return null;
         }
+        applyAudioSession();
         audioCtx = new AudioCtx();
+        audioCtx.onstatechange = function () {
+          updateReadyStatus();
+        };
         masterGain = audioCtx.createGain();
         masterGain.gain.value = volumePct / 100;
 
@@ -688,9 +716,13 @@
       }
 
       function unlockAudio() {
+        applyAudioSession();
+        if (audioCtx && (audioCtx.state === 'interrupted' || audioCtx.state === 'closed')) {
+          resetAudioContext();
+        }
         var ctx = ensureAudioContext();
         if (!ctx) return;
-        if (ctx.state === 'suspended' && ctx.resume) {
+        if (ctx.state !== 'running' && ctx.resume) {
           try { ctx.resume(); } catch (e) {}
         }
         // Play silent 1-sample buffer for legacy iOS Safari unlock
@@ -752,10 +784,12 @@
         if (decodedCount >= CLIPS.length && CLIPS.length > 0) {
           statusDot.className = 'live-dot';
           var prefix = offlineReady ? '离线就绪 ✓ · ' : '就绪 · ';
-          if (forceLoudMode) {
-            statusText.textContent = prefix + '强响模式（无视静音键）';
+          if (sessionMode === 'playback') {
+            statusText.textContent = prefix + '强响模式（无视静音，会停BGM）';
+          } else if (sessionMode === 'ambient') {
+            statusText.textContent = prefix + '平行混音（不中断BGM，需关静音键）';
           } else {
-            statusText.textContent = prefix + '混音不中断BGM（无声请关静音键）';
+            statusText.textContent = prefix + '闪避混音（叠加BGM不中断，需关静音键）';
           }
         } else {
           statusDot.className = 'live-dot loading';
@@ -862,13 +896,17 @@
         startVisualLoop();
       }
 
-      function triggerClip(clip) {
+      function triggerClip(clip, retried) {
         applyAudioSession();
 
         // In Force Loud mode without navigator.audioSession, use HTML5 <audio> so iOS ignores mute switch
-        if (forceLoudMode && !navigator.audioSession) {
+        if (sessionMode === 'playback' && !navigator.audioSession) {
           playHtmlFallback(clip);
           return;
+        }
+
+        if (audioCtx && (audioCtx.state === 'interrupted' || audioCtx.state === 'closed')) {
+          resetAudioContext();
         }
 
         var ctx = ensureAudioContext();
@@ -877,23 +915,54 @@
           return;
         }
 
-        // Synchronously resume inside trusted click gesture (required by iOS Safari / Standalone PWA)
-        if (ctx.state !== 'running' && ctx.resume) {
-          try { ctx.resume(); } catch (e) {}
+        function playNow() {
+          if (buffers[clip.id]) {
+            startBuffer(clip, buffers[clip.id]);
+          } else {
+            decodeClip(clip).then(function (buf) {
+              startBuffer(clip, buf);
+            }).catch(function () {
+              if (!retried) {
+                resetAudioContext();
+                triggerClip(clip, true);
+              } else {
+                playHtmlFallback(clip);
+              }
+            });
+          }
         }
 
-        if (buffers[clip.id]) {
-          startBuffer(clip, buffers[clip.id]);
-        } else {
-          decodeClip(clip).then(function (buf) {
-            if (ctx.state !== 'running' && ctx.resume) {
-              try { ctx.resume(); } catch (e) {}
-            }
-            startBuffer(clip, buf);
-          }).catch(function () {
-            playHtmlFallback(clip);
-          });
+        if (ctx.state === 'running') {
+          playNow();
+          return;
         }
+
+        // Resume inside trusted click gesture; if iOS keeps it interrupted, rebuild context once
+        if (ctx.resume) {
+          try {
+            var p = ctx.resume();
+            if (p && p.then) {
+              p.then(function () {
+                if (audioCtx && audioCtx.state !== 'running' && !retried) {
+                  resetAudioContext();
+                  triggerClip(clip, true);
+                } else {
+                  playNow();
+                }
+              }).catch(function () {
+                if (!retried) {
+                  resetAudioContext();
+                  triggerClip(clip, true);
+                } else {
+                  playHtmlFallback(clip);
+                }
+              });
+              return;
+            }
+          } catch (e) {}
+        }
+
+        playNow();
       }
 
       function formatSec(sec) {
@@ -1057,12 +1126,18 @@
       });
 
       sessionBtn.addEventListener('click', function () {
-        forceLoudMode = !forceLoudMode;
-        applyAudioSession();
-        updateReadyStatus();
+        if (sessionMode === 'transient') {
+          sessionMode = 'ambient';
+        } else if (sessionMode === 'ambient') {
+          sessionMode = 'playback';
+        } else {
+          sessionMode = 'transient';
+        }
         try {
-          localStorage.setItem('laugh_force_loud', forceLoudMode ? '1' : '0');
+          localStorage.setItem('laugh_session_mode', sessionMode);
         } catch (e) {}
+        resetAudioContext();
+        updateReadyStatus();
       });
 
       modeBtn.addEventListener('click', function () {
@@ -1119,6 +1194,9 @@
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') {
           requestWakeLock();
+          if (audioCtx && (audioCtx.state === 'interrupted' || audioCtx.state === 'closed')) {
+            resetAudioContext();
+          }
         }
       });
 
